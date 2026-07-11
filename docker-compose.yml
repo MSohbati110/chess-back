@@ -1,0 +1,325 @@
+x-logging: &json-logging-options
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  web:
+    container_name: chess-web
+    build: .
+    ports:
+      - "${WEB_PORT}:8000"
+    env_file:
+      - .env
+    environment:
+      - POSTGRES_HOST=db
+      - REDIS_HOST=redis
+    healthcheck:
+      test: [
+        "CMD-SHELL",
+        "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health/')\" || exit 1"
+      ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --loop uvloop --reload
+    volumes:
+      - ./app:/app/app # TODO delete this
+      - static_volume:/app/staticfiles
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - backend
+      - observability
+    restart: unless-stopped
+    logging: *json-logging-options
+
+  db:
+    container_name: db
+    image: docker.arvancloud.ir/postgres:18-alpine
+    expose:
+      - "5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    shm_size: 256mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    networks:
+      - backend
+    restart: unless-stopped
+    logging: *json-logging-options
+
+  redis:
+    container_name: redis
+    image: docker.arvancloud.ir/redis:8.6-alpine
+    expose:
+      - "6379"
+    command: >
+      redis-server
+      --appendonly yes
+      --requirepass ${REDIS_PASSWORD}
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    volumes:
+      - redis_data:/data
+    networks:
+      - backend
+    restart: unless-stopped
+    logging: *json-logging-options
+
+  # ── Observability ──────────────────────────────────────────────
+
+  otel-collector:
+    container_name: otel-collector
+    image: docker.arvancloud.ir/otel/opentelemetry-collector-contrib:0.151.0
+    ports:
+      - "${OTEL_GRPC_PORT}:4317"
+      - "${OTEL_HTTP_PORT}:4318"
+      - "${OTEL_METRICS_PORT}:8889"
+    environment:
+      - JAEGER_ENDPOINT=${JAEGER_ENDPOINT}
+      - OTEL_METRICS_PORT=${OTEL_METRICS_PORT}
+      - OTEL_LOG_LEVEL=${OTEL_LOG_LEVEL}
+      - ENVIRONMENT=${ENVIRONMENT}
+    command: ["--config=/etc/otel-collector-config.yaml"]
+    mem_limit: ${OTEL_MEMORY_LIMIT}
+    cpus: ${OTEL_CPU_LIMIT}
+    healthcheck:
+      test: ["CMD", "/otelcol-contrib", "--version"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    volumes:
+      - ./monitoring/otel-collector-config.yaml:/etc/otel-collector-config.yaml
+    depends_on:
+      jaeger:
+        condition: service_healthy
+    networks:
+      - observability
+    restart: unless-stopped
+    logging: *json-logging-options
+
+  jaeger:
+    container_name: jaeger
+    image: docker.arvancloud.ir/jaegertracing/all-in-one:1.55
+    ports:
+      - "${JAEGER_UI_PORT}:16686"
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+      - SPAN_STORAGE_TYPE=${JAEGER_STORAGE_TYPE}
+      - MEMORY_MAX_TRACES=${JAEGER_MAX_TRACES}
+      - COLLECTOR_ZIPKIN_HOST_PORT=:9411
+      - LOG_LEVEL=${JAEGER_LOG_LEVEL}
+    mem_limit: ${JAEGER_MEMORY_LIMIT}
+    cpus: ${JAEGER_CPU_LIMIT}
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:14269/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    networks:
+      - observability
+    restart: unless-stopped
+    logging: *json-logging-options
+
+  prometheus:
+    container_name: prometheus
+    image: docker.arvancloud.ir/prom/prometheus:v3
+    ports:
+      - "127.0.0.1:9090:9090"  # Bind to localhost only
+    user: "65534:65534"
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=15d'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:9090/-/healthy || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    networks:
+      - observability
+    restart: unless-stopped
+    logging: *json-logging-options
+
+  grafana:
+    container_name: grafana
+    image: docker.arvancloud.ir/grafana/grafana:12.4
+    ports:
+      - "127.0.0.1:3000:3000"  # Bind to localhost only
+    user: "472:472"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER}
+      GF_PATHS_PROVISIONING: /etc/grafana/provisioning
+      GF_SERVER_ROOT_URL: ${GRAFANA_ROOT_URL}
+      GF_SECURITY_SECRET_KEY: ${GRAFANA_SECRET_KEY}
+      GF_DATABASE_TYPE: ${GRAFANA_DB_TYPE}
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:3000/api/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    networks:
+      - observability
+    restart: unless-stopped
+    logging: *json-logging-options
+
+  graylog:
+    container_name: graylog
+    image: docker.arvancloud.ir/graylog/graylog:7.1
+    ports:
+      - "${GRAYLOG_WEB_PORT}:9000" # Web UI
+      - "${GRAYLOG_PORT}:12201/udp" # GELF UDP
+    environment:
+      GRAYLOG_PASSWORD_SECRET: ${GRAYLOG_PASSWORD_SECRET}
+      GRAYLOG_ROOT_PASSWORD_SHA2: ${GRAYLOG_ROOT_PASSWORD_SHA2}
+      GRAYLOG_HTTP_EXTERNAL_URI: ${GRAYLOG_HTTP_EXTERNAL_URI}
+      GRAYLOG_ELASTICSEARCH_HOSTS: http://opensearch:9200
+      GRAYLOG_MONGODB_URI: mongodb://${MONGO_USER}:${MONGO_PASSWORD}@mongo:27017/graylog?authSource=admin
+    depends_on:
+      opensearch:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+    networks:
+      - observability
+    restart: unless-stopped
+    logging: *json-logging-options
+
+  opensearch:
+    container_name: opensearch
+    image: docker.arvancloud.ir/opensearchproject/opensearch:2.15.0
+    expose:
+      - "9200"
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+      bootstrap.memory_lock: "true"
+    ulimits:
+      memlock:
+        soft: 262144
+        hard: 262144
+      nofile:
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      test: >
+        curl -fs http://localhost:9200/_cluster/health
+        | grep -Eq '"status":"(green|yellow)"'
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+    networks:
+      - observability
+    restart: unless-stopped
+    logging: *json-logging-options
+
+  mongo:
+    container_name: mongo
+    image: docker.arvancloud.ir/mongo:8.3.1
+    expose:
+      - "27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD}
+      MONGO_INITDB_DATABASE: graylog
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval 'db.runCommand({ ping: 1 }).ok' | grep 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    volumes:
+      - mongo_data:/data/db
+    networks:
+      - observability
+    restart: unless-stopped
+    logging: *json-logging-options
+
+  postgres-exporter:
+    container_name: postgres-exporter
+    image: docker.arvancloud.ir/wrouesnel/postgres_exporter:latest
+    expose:
+      - "9187"
+    environment:
+      DATA_SOURCE_URI: "db:5432/${POSTGRES_DB}?sslmode=disable"
+      DATA_SOURCE_USER: "${POSTGRES_USER}"
+      DATA_SOURCE_PASS: "${POSTGRES_PASSWORD}"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - backend
+      - observability
+    restart: unless-stopped
+    logging: *json-logging-options
+
+  redis-exporter:
+    container_name: redis-exporter
+    image: docker.arvancloud.ir/oliver006/redis_exporter:latest
+    expose:
+      - "9121"
+    environment:
+      REDIS_ADDR: redis://:${REDIS_PASSWORD}@redis:6379
+      REDIS_EXPORTER_SKIP_TLS_VERIFICATION: "false"
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - backend
+      - observability
+    restart: unless-stopped
+    logging: *json-logging-options
+    
+
+volumes:
+  static_volume:
+  postgres_data:
+  redis_data:
+  prometheus_data:
+  grafana_data:
+  opensearch_data:
+  mongo_data:
+
+networks:
+  backend:
+  observability:

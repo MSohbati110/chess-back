@@ -1,0 +1,19 @@
+apiVersion: 1
+providers:
+  - name: Fastapi
+    type: file
+    options:
+      path: /etc/grafana/provisioning/dashboards/fastapi
+    editable: true
+
+  - name: 'PostgreSQL'
+    type: file
+    options:
+      path: /etc/grafana/provisioning/dashboards/postgres
+    editable: true
+
+  - name: 'Redis'
+    type: file
+    options:
+      path: /etc/grafana/provisioning/dashboards/redis
+    editable: true

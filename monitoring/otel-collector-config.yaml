@@ -1,0 +1,82 @@
+receivers:
+  otlp:
+    protocols:
+      grpc: {endpoint: "0.0.0.0:4317"}
+      http: {endpoint: "0.0.0.0:4318"}
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+  pprof:
+    endpoint: 0.0.0.0:1777
+
+  zpages:
+    endpoint: 0.0.0.0:55679
+
+processors:
+  batch:
+    timeout: 10s
+    send_batch_size: 1024
+    send_batch_max_size: 2048
+
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 25
+
+  resource:
+    attributes:
+      - key: environment
+        value: ${ENVIRONMENT}
+        action: insert
+      - key: service_name
+        from_attribute: service.name
+        action: insert
+      - key: instance_id
+        from_attribute: instance.id
+        action: insert
+
+exporters:
+  # Prometheus for metrics
+  prometheus:
+    endpoint: "0.0.0.0:${OTEL_METRICS_PORT}"
+    namespace: fastapi
+    const_labels:
+      environment: ${ENVIRONMENT}
+    resource_to_telemetry_conversion:
+      enabled: true
+    enable_open_metrics: true
+    send_timestamps: true
+    metric_expiration: 5m
+
+  # Jaeger for distributed tracing
+  otlp_grpc/jaeger:
+    endpoint: ${JAEGER_ENDPOINT}
+    tls:
+      insecure: true
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+
+  # Debug logging
+  debug:
+    verbosity: detailed
+    sampling_initial: 5
+    sampling_thereafter: 200
+
+service:
+  extensions: [health_check, pprof, zpages]
+
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [otlp_grpc/jaeger, debug]
+
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [prometheus]
